@@ -95,7 +95,7 @@ export async function registerUser(
 
   // Every public signup is a student.
   // Admin access must be assigned securely outside this function.
-  await setDoc(doc(cloudDb, "users", user.uid), {
+  await setDoc(doc(cloudDb, "user", user.uid), {
     name: name.trim(),
     email: user.email,
     role: "student",

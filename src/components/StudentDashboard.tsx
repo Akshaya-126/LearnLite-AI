@@ -1,7 +1,13 @@
 
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { User } from "firebase/auth";
 import ReactMarkdown from "react-markdown";
+import * as pdfjsLib from "pdfjs-dist";
+import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import mammoth from "mammoth";
 import remarkGfm from "remark-gfm";
 
 import {
@@ -31,6 +37,8 @@ import {
   syncLearningSession,
   syncQuizAttempt,
 } from "../sync";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
 // =====================================================
 // TYPES
@@ -310,6 +318,59 @@ function parseQuizResponse(raw: string): QuizQuestion[] {
   });
 }
 
+async function extractDocumentText(file: File): Promise<string> {
+  const maxFileSize = 10 * 1024 * 1024;
+
+  if (file.size > maxFileSize) {
+    throw new Error("Please choose a document smaller than 10 MB.");
+  }
+
+  const extension = file.name.split(".").pop()?.toLowerCase();
+
+  if (extension === "txt") {
+    return (await file.text()).trim();
+  }
+
+  if (extension === "docx") {
+    const arrayBuffer = await file.arrayBuffer();
+    const result = await mammoth.extractRawText({ arrayBuffer });
+    return result.value.trim();
+  }
+
+  if (extension === "pdf") {
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer),
+    }).promise;
+
+    const pageTexts: string[] = [];
+
+    try {
+      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+        const page = await pdf.getPage(pageNumber);
+        const textContent = await page.getTextContent();
+
+        const pageText = textContent.items
+          .map((item) => {
+            if ("str" in item && typeof item.str === "string") {
+              return item.str;
+            }
+            return "";
+          })
+          .join(" ");
+
+        pageTexts.push(pageText);
+      }
+    } finally {
+      await pdf.cleanup();
+    }
+
+    return pageTexts.join("\n").trim();
+  }
+
+  throw new Error("Unsupported file type. Please upload a PDF, DOCX, or TXT file.");
+}
+
 function formatStudyDuration(seconds: number): string {
   const safeSeconds = Math.max(
     0,
@@ -343,7 +404,10 @@ function MarkdownContent({
 }) {
   return (
     <div className="markdown-content">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+      >
         {content}
       </ReactMarkdown>
     </div>
@@ -415,7 +479,6 @@ function PrimaryButton({
 
 export default function StudentDashboard({
   user,
-  onLogout,
 }: StudentDashboardProps) {
   const [page, setPage] = useState<Page>("dashboard");
 
@@ -442,6 +505,12 @@ export default function StudentDashboard({
 
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
+
+  // Uploaded document state. Text is extracted in the browser.
+  const [documentName, setDocumentName] = useState("");
+  const [documentText, setDocumentText] = useState("");
+  const [documentConsent, setDocumentConsent] = useState(false);
+  const [documentLoading, setDocumentLoading] = useState(false);
 
   const [route, setRoute] = useState<
     "LOCAL" | "CLOUD" | null
@@ -847,10 +916,65 @@ ${record.question}`
   }, [user?.uid, isOnline, refreshData]);
 
   // ===================================================
+  // DOCUMENT UPLOAD
+  // ===================================================
+
+  async function handleDocumentUpload(
+    event: React.ChangeEvent<HTMLInputElement>
+  ) {
+    const file = event.target.files?.[0];
+
+    // Allow selecting the same file again after removing it.
+    event.target.value = "";
+
+    if (!file) return;
+
+    setDocumentLoading(true);
+    setError("");
+    setDocumentName("");
+    setDocumentText("");
+    setDocumentConsent(false);
+
+    try {
+      const extractedText = await extractDocumentText(file);
+
+      if (!extractedText) {
+        throw new Error(
+          "No readable text was found. Scanned PDFs may need OCR before they can be used."
+        );
+      }
+
+      // Keep the prompt bounded to avoid sending extremely large documents.
+      const maxCharacters = 60000;
+      const clippedText = extractedText.slice(0, maxCharacters);
+
+      setDocumentName(file.name);
+      setDocumentText(clippedText);
+      setStatus(
+        extractedText.length > maxCharacters
+          ? "Document ready (text shortened to fit the AI context)"
+          : "Document ready to use"
+      );
+    } catch (err) {
+      setError(`Unable to read document: ${getErrorMessage(err)}`);
+      setStatus("Document could not be processed");
+    } finally {
+      setDocumentLoading(false);
+    }
+  }
+
+  function removeDocument() {
+    setDocumentName("");
+    setDocumentText("");
+    setDocumentConsent(false);
+    setStatus("Document removed");
+  }
+
+  // ===================================================
   // ASK LEARNLITE AI
   // ===================================================
 
-  async function askLearnLite() {
+  async function askLearnLite(routeOverride?: "LOCAL" | "CLOUD") {
     if (
       !question.trim() ||
       loading ||
@@ -862,11 +986,35 @@ ${record.question}`
     const questionText = question.trim();
 
     const decision = decideRoute(questionText);
+    const selectedRoute = routeOverride || decision.route;
+
+    if (documentText && !documentConsent) {
+      setError(
+        "Please confirm that you want LearnLite AI to use the extracted text from your uploaded document."
+      );
+      return;
+    }
+
+    // Do not queue a new cloud request when the device is offline.
+    // Keep the question in the text box so the student can retry or use local AI.
+    if (selectedRoute === "CLOUD" && !navigator.onLine) {
+      setRoute("CLOUD");
+      setError(
+        "This question requires Cloud AI, but an internet connection is unavailable. Connect to the internet and try again, or choose 'Try with on-device AI' for a simpler explanation."
+      );
+      setStatus("Cloud AI unavailable while offline");
+      return;
+    }
+
+    const documentContext =
+      documentText && documentConsent
+        ? `\n\nStudent-provided document: ${documentName}\nUse the following extracted document text as context. Base the answer on it where relevant, and say when the document does not contain the requested information.\n\n${documentText}`
+        : "";
 
     setLoading(true);
     setError("");
     setAnswer("");
-    setRoute(decision.route);
+    setRoute(selectedRoute);
 
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
@@ -880,7 +1028,7 @@ ${record.question}`
         "not_required";
 
     try {
-      if (decision.route === "LOCAL") {
+      if (selectedRoute === "LOCAL") {
         setStatus(
           "Preparing on-device inference..."
         );
@@ -889,15 +1037,16 @@ ${record.question}`
 
         const result =
           await localModel.generateContent(
-            `You are LearnLite AI, a helpful student learning assistant.
+            `You are LearnLite AI, a student learning assistant.
 
-Explain the following question in beginner-friendly language.
-Use headings, short paragraphs, and examples where useful.
-Explain difficult ideas step by step.
-Avoid unnecessary complexity.
+Explain the question accurately in beginner-friendly language.
+Use clear headings and a logical step-by-step structure.
+Explain difficult ideas fully and include relevant examples.
+Use equations or code when they help understanding.
+Provide enough detail for the student to understand the topic; do not artificially shorten the explanation.
 
 Student question:
-${questionText}`
+${questionText}${documentContext}`
           );
 
         generatedAnswer =
@@ -910,18 +1059,8 @@ ${questionText}`
         setStatus(
           "Answered using on-device AI"
         );
-      } else if (!navigator.onLine) {
-        generatedAnswer =
-          "Your question has been saved for cloud analysis. " +
-          "It requires deeper reasoning, but you are currently offline. " +
-          "Reconnect to the internet to receive the cloud-generated explanation.";
-
-        cloudStatus = "pending";
-
-        setStatus(
-          "Saved for cloud analysis"
-        );
       } else {
+        // Connectivity was checked immediately before entering this branch.
         setStatus(
           "Escalating to cloud intelligence..."
         );
@@ -932,13 +1071,13 @@ ${questionText}`
           await cloudModel.generateContent(
             `You are LearnLite AI, an advanced educational assistant.
 
-Break down complex concepts into understandable steps.
-Show the reasoning clearly.
-Use examples, equations, or code where appropriate.
-Do not invent facts.
+Answer accurately and explain complex concepts in a clear, logical sequence.
+Show the important reasoning steps. Include relevant examples, equations, or code where appropriate.
+State uncertainty when information is insufficient; do not invent facts.
+Provide a sufficiently detailed explanation rather than artificially shortening it.
 
 Student question:
-${questionText}`
+${questionText}${documentContext}`
           );
 
         generatedAnswer =
@@ -962,8 +1101,11 @@ ${questionText}`
         answer: generatedAnswer,
         topic: decision.topic,
         taskType: decision.taskType,
-        route: decision.route,
-        routingReason: decision.reason,
+        route: selectedRoute,
+        routingReason:
+          selectedRoute === decision.route
+            ? decision.reason
+            : "The student chose on-device AI because cloud processing was unavailable.",
         localInferenceTimeMs: localTime,
         cloudInferenceTimeMs: cloudTime,
         cloudStatus,
@@ -971,20 +1113,57 @@ ${questionText}`
         syncStatus: "pending",
       };
 
-      await saveLearningRecord(record);
-
+      // Show the completed answer immediately. Local persistence and cloud
+      // synchronization should not delay the student's ability to read it.
       setAnswer(generatedAnswer);
       setQuestion("");
+      setStatus(
+        selectedRoute === "LOCAL"
+          ? "Answered using on-device AI · Saving learning history..."
+          : "Answered using cloud AI · Saving learning history..."
+      );
 
-      await refreshData();
+      // Save and synchronize independently so a history/network issue does
+      // not hide an answer that the model has already generated.
+      void (async () => {
+        try {
+          await saveLearningRecord(record);
+          await refreshData();
 
-      if (navigator.onLine) {
-        await syncLearningRecord(record);
-        await refreshData();
-      }
+          if (navigator.onLine) {
+            await syncLearningRecord(record);
+            await refreshData();
+          }
+
+          setStatus(
+            navigator.onLine
+              ? "Answer saved and learning data synchronized"
+              : "Answer saved on this device; sync will resume when online"
+          );
+        } catch (saveError) {
+          console.error(
+            "Learning history save/sync failed:",
+            saveError
+          );
+          setStatus(
+            "Answer generated, but saving history failed. Please try synchronizing again."
+          );
+        }
+      })();
     } catch (err) {
-      setError(getErrorMessage(err));
-      setStatus("Unable to complete request");
+      const message = getErrorMessage(err);
+
+      if (selectedRoute === "CLOUD") {
+        setError(
+          !navigator.onLine
+            ? "Your internet connection was lost while contacting Cloud AI. Reconnect and try again, or choose 'Try with on-device AI' for a simpler explanation."
+            : `Cloud AI could not complete the request: ${message}. Please try again or use on-device AI.`
+        );
+        setStatus("Cloud AI request unsuccessful");
+      } else {
+        setError(message);
+        setStatus("Unable to complete request");
+      }
     } finally {
       setLoading(false);
     }
@@ -1021,11 +1200,12 @@ ${questionText}`
 
       const result =
         await localModel.generateContent(
-          `Create an educational multiple-choice quiz.
+          `Create a clear, accurate educational multiple-choice quiz at beginner-to-intermediate level.
+Write unambiguous questions, plausible options, and useful explanations.
 
 Topic: ${quizTopic.trim()}
 
-Return ONLY valid JSON. Do not use Markdown code fences.
+Return ONLY valid JSON with no Markdown code fences or extra text.
 
 Required JSON structure:
 {
@@ -1929,6 +2109,54 @@ Rules:
         />
 
         <div className="ll-card ll-learn-card">
+          <div className="ll-document-upload">
+            <label className="ll-field">
+              Upload learning material (optional)
+              <input
+                type="file"
+                accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+                onChange={(event) => void handleDocumentUpload(event)}
+                disabled={loading || documentLoading}
+              />
+            </label>
+
+            <p className="ll-small-muted">
+              Supported formats: PDF, DOCX, and TXT. Files are read in your browser; scanned PDFs may require OCR.
+            </p>
+
+            {documentLoading && (
+              <p className="ll-muted">Reading document...</p>
+            )}
+
+            {documentName && (
+              <div className="ll-document-selected">
+                <strong>{documentName}</strong>
+                <button
+                  type="button"
+                  className="ll-text-button"
+                  onClick={removeDocument}
+                  disabled={loading}
+                >
+                  Remove
+                </button>
+              </div>
+            )}
+
+            {documentName && (
+              <label className="ll-document-consent">
+                <input
+                  type="checkbox"
+                  checked={documentConsent}
+                  onChange={(event) => setDocumentConsent(event.target.checked)}
+                  disabled={loading}
+                />
+                <span>
+                  I agree to let LearnLite AI use the extracted text from this document to answer my question. If Cloud AI is selected, this text may be sent to the cloud AI service.
+                </span>
+              </label>
+            )}
+          </div>
+
           <label className="ll-field">
             Your question
 
@@ -1951,7 +2179,7 @@ Rules:
               <p className="ll-small-muted">
                 {isOnline
                   ? "Internet connection available"
-                  : "Offline mode: cloud requests can be queued"}
+                  : "Offline mode: simple questions can use on-device AI; cloud questions need internet"}
               </p>
             </div>
 
@@ -1960,7 +2188,10 @@ Rules:
                 void askLearnLite()
               }
               disabled={
-                loading || !question.trim()
+                loading ||
+                documentLoading ||
+                !question.trim() ||
+                Boolean(documentName && !documentConsent)
               }
             >
               {loading
@@ -1990,6 +2221,20 @@ Rules:
         {error && (
           <div className="ll-error">
             {error}
+          </div>
+        )}
+
+        {route === "CLOUD" && error && question.trim() && (
+          <div className="ll-card">
+            <p>
+              Cloud AI is unavailable. You can retry after checking your connection, or ask a simpler question using the on-device model. Your question will remain in the text box.
+            </p>
+            <PrimaryButton
+              onClick={() => void askLearnLite("LOCAL")}
+              disabled={loading || documentLoading || Boolean(documentName && !documentConsent)}
+            >
+              Try with on-device AI
+            </PrimaryButton>
           </div>
         )}
 
@@ -2827,24 +3072,7 @@ Rules:
           ))}
         </nav>
 
-        <div className="ll-sidebar-bottom">
-          <div className="ll-user-card">
-            <strong>Signed in</strong>
-
-            <span>
-              {user.displayName || user.email}
-            </span>
-
-            <small>Student account</small>
-          </div>
-
-          <button
-            className="ll-logout-button"
-            onClick={onLogout}
-          >
-            ↪ Logout
-          </button>
-        </div>
+        
       </aside>
 
       <main className="ll-main">
