@@ -2,7 +2,7 @@
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import ReactMarkdown from "react-markdown";
 import * as pdfjsLib from "pdfjs-dist";
@@ -24,6 +24,10 @@ import {
   saveLearningSession,
   getAllQuizAttempts,
   saveQuizAttempt,
+  getAllQueuedQuestions,
+  saveQueuedQuestion,
+  updateQueuedQuestion,
+  type QueuedQuestion,
   type LearningRecord,
   type LearningSession,
   type QuizAttempt,
@@ -57,10 +61,32 @@ type QuizPayload = {
   questions: QuizQuestion[];
 };
 
+type GeneratedQuiz = {
+  id: string;
+  topic: string;
+  status: "waiting" | "generating" | "ready" | "failed";
+  questions: QuizQuestion[];
+  error: string;
+  createdAt: string;
+};
+
 type StudentDashboardProps = {
   user: User;
   onLogout: () => void;
 };
+
+// All AI calls share one promise-based lock so queue processing, pending
+// cloud retries, Ask AI, and quiz generation never run model calls in parallel.
+let inferenceChain: Promise<void> = Promise.resolve();
+
+function runInferenceSequentially<T>(task: () => Promise<T>): Promise<T> {
+  const current = inferenceChain.then(task, task);
+  inferenceChain = current.then(
+    () => undefined,
+    () => undefined
+  );
+  return current;
+}
 
 // =====================================================
 // HELPERS
@@ -489,8 +515,6 @@ export default function StudentDashboard({
   const [selectedQuiz, setSelectedQuiz] =
     useState<QuizAttempt | null>(null);
 
-  const [selectedActivityDate, setSelectedActivityDate] =
-    useState(localDateKey(new Date()));
 
   const [loading, setLoading] = useState(false);
 
@@ -546,6 +570,13 @@ export default function StudentDashboard({
   const [quizHistory, setQuizHistory] =
     useState<QuizAttempt | null>(null);
 
+  // Separate topic-based quiz queue. Generated quizzes are shown on Quick Quiz.
+  const [quizStackDraft, setQuizStackDraft] = useState("");
+  const [quizStackStagedTopics, setQuizStackStagedTopics] = useState<string[]>([]);
+  const [generatedQuizzes, setGeneratedQuizzes] = useState<GeneratedQuiz[]>([]);
+  const [quizQueueBusy, setQuizQueueBusy] = useState(false);
+  const quizQueueWorkerRef = useRef(false);
+
   // History detail state.
 
   const [selectedRecord, setSelectedRecord] =
@@ -554,6 +585,17 @@ export default function StudentDashboard({
   const [historySearch, setHistorySearch] = useState("");
   const [historyFilter, setHistoryFilter] =
     useState("ALL");
+
+  // Multi-question queue state. Each line entered by the student becomes
+  // one independently routed question in the persistent IndexedDB queue.
+  const [queueDraft, setQueueDraft] = useState("");
+  const [queueStagedQuestions, setQueueStagedQuestions] = useState<string[]>([]);
+  const [queuedQuestions, setQueuedQuestions] =
+    useState<QueuedQuestion[]>([]);
+  const [queueLoaded, setQueueLoaded] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const queueWorkerRef = useRef(false);
+  const queueNotificationRef = useRef(false);
 
   // ===================================================
   // NETWORK STATE
@@ -608,6 +650,205 @@ export default function StudentDashboard({
       void refreshData();
     }
   }, [user, refreshData]);
+
+  // ===================================================
+  // PERSISTENT QUESTION QUEUE
+  // ===================================================
+
+  const refreshQueue = useCallback(async () => {
+    if (!user) return;
+    const stored = await getAllQueuedQuestions(user.uid);
+    // A tab may have closed while an item was marked processing. Reset it
+    // to waiting so the next app session can safely resume the queue.
+    const recovered: QueuedQuestion[] = [];
+    for (const item of stored) {
+      if (item.status === "processing") {
+        await updateQueuedQuestion(user.uid, item.id, { status: "waiting", route: null, startedAt: null });
+        recovered.push({ ...item, status: "waiting", route: null, startedAt: null });
+      } else {
+        recovered.push(item);
+      }
+    }
+    setQueuedQuestions(recovered);
+    setQueueLoaded(true);
+  }, [user]);
+
+  useEffect(() => {
+    void refreshQueue().catch((err) => {
+      console.error("Unable to load question queue:", err);
+      setError(`Unable to load question queue: ${getErrorMessage(err)}`);
+    });
+  }, [refreshQueue]);
+
+  function addQuestionToStack() {
+    const questionText = queueDraft.trim();
+    if (!questionText) return;
+
+    setQueueStagedQuestions((previous) => [...previous, questionText]);
+    setQueueDraft("");
+    setStatus(`Question ${queueStagedQuestions.length + 1} added. You can enter the next question.`);
+  }
+
+  async function submitQuestionStack() {
+    if (!user || queueBusy) return;
+
+    const questions = [
+      ...queueStagedQuestions,
+      ...(queueDraft.trim() ? [queueDraft.trim()] : []),
+    ];
+
+    if (questions.length === 0) return;
+
+    const batchId = crypto.randomUUID();
+    const batchStartTime = Date.now();
+
+    try {
+      for (const [index, text] of questions.entries()) {
+        const item: QueuedQuestion = {
+          id: crypto.randomUUID(),
+          userId: user.uid,
+          batchId,
+          question: text,
+          status: "waiting",
+          route: null,
+          answer: "",
+          error: "",
+          // Unique increasing timestamps preserve the exact insertion order,
+          // even when all items are submitted in the same batch.
+          createdAt: new Date(batchStartTime + index).toISOString(),
+          startedAt: null,
+          completedAt: null,
+        };
+        await saveQueuedQuestion(item);
+      }
+
+      setQueueDraft("");
+      setQueueStagedQuestions([]);
+      queueNotificationRef.current = false;
+      await refreshQueue();
+      setStatus(`${questions.length} question${questions.length === 1 ? "" : "s"} submitted. Processing will begin in order.`);
+    } catch (err) {
+      setError(`Could not submit questions: ${getErrorMessage(err)}`);
+    }
+  }
+
+  async function retryFailedQueueItems() {
+    if (!user) return;
+    try {
+      const failed = queuedQuestions.filter((item) => item.status === "failed");
+      for (const item of failed) {
+        await updateQueuedQuestion(user.uid, item.id, {
+          status: "waiting",
+          route: null,
+          error: "",
+          startedAt: null,
+          completedAt: null,
+        });
+      }
+      await refreshQueue();
+      setStatus(`${failed.length} failed question${failed.length === 1 ? "" : "s"} returned to the queue`);
+    } catch (err) {
+      setError(`Could not retry failed questions: ${getErrorMessage(err)}`);
+    }
+  }
+
+  const processQuestionQueue = useCallback(async () => {
+    if (!user || !queueLoaded || queueWorkerRef.current) return;
+    queueWorkerRef.current = true;
+    setQueueBusy(true);
+
+    try {
+      let items = await getAllQueuedQuestions(user.uid);
+      items = items.sort((a, b) => {
+        const timeDifference = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        return timeDifference !== 0 ? timeDifference : a.id.localeCompare(b.id);
+      });
+
+      for (const item of items) {
+        if (item.status !== "waiting") continue;
+
+        const decision = decideRoute(item.question);
+        if (decision.route === "CLOUD" && !navigator.onLine) {
+          setStatus("A queued question needs Cloud AI. Queue paused until internet is available.");
+          break;
+        }
+
+        const startedAt = new Date().toISOString();
+        await updateQueuedQuestion(user.uid, item.id, { status: "processing", route: decision.route, startedAt, error: "" });
+        setQueuedQuestions((previous) => previous.map((q) => q.id === item.id ? { ...q, status: "processing", route: decision.route, startedAt, error: "" } : q));
+        setStatus(`Processing queued question ${items.indexOf(item) + 1} of ${items.length} using ${decision.route} AI...`);
+
+        try {
+          const start = performance.now();
+          const prompt = decision.route === "LOCAL"
+            ? `You are LearnLite AI, a student learning assistant.\n\nExplain the question accurately in beginner-friendly language. Use clear headings and a logical step-by-step structure. Explain difficult ideas fully and include relevant examples. Use equations or code when they help understanding. Provide enough detail; do not artificially shorten the explanation.\n\nStudent question:\n${item.question}`
+            : `You are LearnLite AI, an advanced educational assistant.\n\nAnswer accurately and explain complex concepts in a clear, logical sequence. Show the important reasoning steps. Include relevant examples, equations, or code where appropriate. State uncertainty when information is insufficient; do not invent facts. Provide a sufficiently detailed explanation.\n\nStudent question:\n${item.question}`;
+          const result = await runInferenceSequentially(() =>
+            decision.route === "LOCAL"
+              ? localModel.generateContent(prompt)
+              : cloudModel.generateContent(prompt)
+          );
+          const generatedAnswer = result.response.text();
+          const elapsed = Math.round(performance.now() - start);
+          const createdAt = new Date().toISOString();
+          const record: LearningRecord = {
+            id: crypto.randomUUID(),
+            userId: user.uid,
+            question: item.question,
+            answer: generatedAnswer,
+            topic: decision.topic,
+            taskType: decision.taskType,
+            route: decision.route,
+            routingReason: decision.reason,
+            localInferenceTimeMs: decision.route === "LOCAL" ? elapsed : 0,
+            cloudInferenceTimeMs: decision.route === "CLOUD" ? elapsed : null,
+            cloudStatus: decision.route === "CLOUD" ? "completed" : "not_required",
+            createdAt,
+            syncStatus: "pending",
+          };
+
+          await saveLearningRecord(record);
+          await updateQueuedQuestion(user.uid, item.id, { status: "completed", route: decision.route, answer: generatedAnswer, error: "", completedAt: new Date().toISOString() });
+          if (navigator.onLine) {
+            try { await syncLearningRecord(record); }
+            catch (syncError) { console.warn("Queued answer saved locally; sync will retry:", syncError); }
+          }
+          setQueuedQuestions((previous) => previous.map((q) => q.id === item.id ? { ...q, status: "completed", route: decision.route, answer: generatedAnswer, error: "", completedAt: new Date().toISOString() } : q));
+          await refreshData();
+        } catch (err) {
+          const message = getErrorMessage(err);
+          await updateQueuedQuestion(user.uid, item.id, { status: "failed", error: message, completedAt: new Date().toISOString() });
+          setQueuedQuestions((previous) => previous.map((q) => q.id === item.id ? { ...q, status: "failed", error: message, completedAt: new Date().toISOString() } : q));
+          console.error("Queued question failed:", item.question, err);
+        }
+      }
+
+      await refreshQueue();
+      await refreshData();
+      const latest = await getAllQueuedQuestions(user.uid);
+      const unfinished = latest.some((item) => item.status === "waiting" || item.status === "processing");
+      if (!unfinished && latest.some((item) => item.status === "completed")) {
+        setStatus("All queued questions have been processed");
+        if ("Notification" in window && Notification.permission === "granted" && !queueNotificationRef.current) {
+          new Notification("LearnLite AI", { body: "All queued questions have been processed. Your answers are ready on the dashboard." });
+          queueNotificationRef.current = true;
+        }
+      }
+    } catch (err) {
+      console.error("Question queue processing error:", err);
+      setError(`Queue processing error: ${getErrorMessage(err)}`);
+    } finally {
+      queueWorkerRef.current = false;
+      setQueueBusy(false);
+    }
+  }, [user, queueLoaded, refreshQueue, refreshData]);
+
+  useEffect(() => {
+    if (!queueLoaded || !isOnline && queuedQuestions.some((item) => item.status === "waiting" && decideRoute(item.question).route === "CLOUD")) return;
+    if (queuedQuestions.some((item) => item.status === "waiting")) {
+      void processQuestionQueue();
+    }
+  }, [queueLoaded, queuedQuestions, isOnline, processQuestionQueue]);
 
   // ===================================================
   // ACTIVE LEARNING SESSION TRACKER
@@ -843,7 +1084,8 @@ export default function StudentDashboard({
             const start = performance.now();
 
             const result =
-              await cloudModel.generateContent(
+              await runInferenceSequentially(() =>
+                cloudModel.generateContent(
                 `You are LearnLite AI, an advanced educational assistant.
 
 Explain the student's question accurately and clearly.
@@ -853,6 +1095,7 @@ Do not invent facts.
 
 Student question:
 ${record.question}`
+                )
               );
 
             const cloudAnswer =
@@ -1036,7 +1279,8 @@ ${record.question}`
         const start = performance.now();
 
         const result =
-          await localModel.generateContent(
+          await runInferenceSequentially(() =>
+            localModel.generateContent(
             `You are LearnLite AI, a student learning assistant.
 
 Explain the question accurately in beginner-friendly language.
@@ -1047,6 +1291,7 @@ Provide enough detail for the student to understand the topic; do not artificial
 
 Student question:
 ${questionText}${documentContext}`
+            )
           );
 
         generatedAnswer =
@@ -1068,7 +1313,8 @@ ${questionText}${documentContext}`
         const start = performance.now();
 
         const result =
-          await cloudModel.generateContent(
+          await runInferenceSequentially(() =>
+            cloudModel.generateContent(
             `You are LearnLite AI, an advanced educational assistant.
 
 Answer accurately and explain complex concepts in a clear, logical sequence.
@@ -1078,6 +1324,7 @@ Provide a sufficiently detailed explanation rather than artificially shortening 
 
 Student question:
 ${questionText}${documentContext}`
+            )
           );
 
         generatedAnswer =
@@ -1170,40 +1417,16 @@ ${questionText}${documentContext}`
   }
 
   // ===================================================
-  // QUIZ GENERATION
+  // QUIZ STACK + GENERATION
   // ===================================================
 
-  async function generateQuiz() {
-    if (
-      !quizTopic.trim() ||
-      loading ||
-      !user
-    ) {
-      return;
-    }
-
-    setLoading(true);
-    setError("");
-    setQuizQuestions([]);
-    setQuizAnswers([]);
-    setQuizIndex(0);
-    setSelectedOption(null);
-    setAnswerRevealed(false);
-    setQuizFinished(false);
-    setLastQuizScore(null);
-    setQuizHistory(null);
-
-    try {
-      setStatus(
-        "Generating five questions using on-device AI..."
-      );
-
-      const result =
-        await localModel.generateContent(
-          `Create a clear, accurate educational multiple-choice quiz at beginner-to-intermediate level.
+  async function generateQuizQuestions(topic: string): Promise<QuizQuestion[]> {
+    const result = await runInferenceSequentially(() =>
+      localModel.generateContent(
+        `Create a clear, accurate educational multiple-choice quiz at beginner-to-intermediate level.
 Write unambiguous questions, plausible options, and useful explanations.
 
-Topic: ${quizTopic.trim()}
+Topic: ${topic}
 
 Return ONLY valid JSON with no Markdown code fences or extra text.
 
@@ -1233,29 +1456,90 @@ Rules:
 - Questions must be beginner-to-intermediate level.
 - Do not include the answer in the question or option text.
 - Explanations must be clear and educational.`
-        );
+      )
+    );
 
-      const questions = parseQuizResponse(
-        result.response.text()
-      );
+    return parseQuizResponse(result.response.text());
+  }
 
-      setQuizQuestions(questions);
-      setQuizStartedAt(
-        new Date().toISOString()
-      );
+  function addQuizTopicToStack() {
+    const topic = quizStackDraft.trim();
+    if (!topic || quizQueueBusy) return;
 
-      setQuizTopic(quizTopic.trim());
+    setQuizStackStagedTopics((previous) => [...previous, topic]);
+    setQuizStackDraft("");
+    setStatus(`Quiz topic ${quizStackStagedTopics.length + 1} added to the Quiz Stack.`);
+  }
 
-      setStatus(
-        "Your five-question quiz is ready"
-      );
-    } catch (err) {
-      setError(
-        `Quiz generation failed: ${getErrorMessage(err)}`
-      );
+  async function submitQuizStack() {
+    if (quizQueueWorkerRef.current || quizQueueBusy) return;
+
+    const topics = [
+      ...quizStackStagedTopics,
+      ...(quizStackDraft.trim() ? [quizStackDraft.trim()] : []),
+    ];
+    if (topics.length === 0) return;
+
+    quizQueueWorkerRef.current = true;
+    setQuizQueueBusy(true);
+    setQuizStackDraft("");
+    setQuizStackStagedTopics([]);
+
+    const newItems: GeneratedQuiz[] = topics.map((topic, index) => ({
+      id: crypto.randomUUID(),
+      topic,
+      status: "waiting",
+      questions: [],
+      error: "",
+      createdAt: new Date(Date.now() + index).toISOString(),
+    }));
+
+    setGeneratedQuizzes((previous) => [...previous, ...newItems]);
+    setError("");
+
+    try {
+      for (const item of newItems) {
+        setGeneratedQuizzes((previous) => previous.map((quiz) =>
+          quiz.id === item.id ? { ...quiz, status: "generating", error: "" } : quiz
+        ));
+        setStatus(`Generating quiz ${newItems.indexOf(item) + 1} of ${newItems.length}: ${item.topic}`);
+
+        try {
+          const questions = await generateQuizQuestions(item.topic);
+          setGeneratedQuizzes((previous) => previous.map((quiz) =>
+            quiz.id === item.id ? { ...quiz, status: "ready", questions } : quiz
+          ));
+        } catch (generationError) {
+          const message = getErrorMessage(generationError);
+          setGeneratedQuizzes((previous) => previous.map((quiz) =>
+            quiz.id === item.id ? { ...quiz, status: "failed", error: message } : quiz
+          ));
+        }
+      }
+
+      setStatus("Quiz Stack processing finished. Ready quizzes are available on the Quick Quiz page.");
     } finally {
-      setLoading(false);
+      quizQueueWorkerRef.current = false;
+      setQuizQueueBusy(false);
     }
+  }
+
+  function startGeneratedQuiz(item: GeneratedQuiz) {
+    if (item.status !== "ready" || item.questions.length !== 5) return;
+
+    setQuizTopic(item.topic);
+    setQuizQuestions(item.questions);
+    setQuizAnswers([]);
+    setQuizIndex(0);
+    setSelectedOption(null);
+    setAnswerRevealed(false);
+    setQuizFinished(false);
+    setLastQuizScore(null);
+    setQuizHistory(null);
+    setQuizStartedAt(new Date().toISOString());
+    setError("");
+    setPage("quiz");
+    setStatus(`Started quiz: ${item.topic}`);
   }
 
   // ===================================================
@@ -1481,128 +1765,6 @@ Rules:
   }, [quizzes]);
 
   // ===================================================
-  // 12-MONTH ACTIVITY CALENDAR
-  // ===================================================
-
-  const activityCalendar = useMemo(() => {
-    const today = new Date();
-
-    today.setHours(0, 0, 0, 0);
-
-    const startDate = new Date(today);
-
-    startDate.setDate(
-      startDate.getDate() - 364
-    );
-
-    // Align the first column with Sunday.
-    startDate.setDate(
-      startDate.getDate() - startDate.getDay()
-    );
-
-    const durationMap = new Map<string, number>();
-
-    sessions.forEach((session) => {
-      const key = session.activityDate;
-
-      durationMap.set(
-        key,
-        (durationMap.get(key) || 0) +
-          Math.max(0, session.durationSeconds)
-      );
-    });
-
-    const days = Array.from(
-      { length: 53 * 7 },
-      (_, index) => {
-        const date = new Date(startDate);
-
-        date.setDate(
-          startDate.getDate() + index
-        );
-
-        const key = localDateKey(date);
-
-        const duration =
-          durationMap.get(key) || 0;
-
-        let level = 0;
-
-        if (
-          duration > 0 &&
-          duration <= 900
-        ) {
-          level = 1;
-        } else if (
-          duration > 900 &&
-          duration <= 1800
-        ) {
-          level = 2;
-        } else if (
-          duration > 1800 &&
-          duration <= 3600
-        ) {
-          level = 3;
-        } else if (duration > 3600) {
-          level = 4;
-        }
-
-        return {
-          key,
-          date,
-          duration,
-          level,
-          future: date > today,
-        };
-      }
-    );
-
-    const weeks = Array.from(
-      { length: 53 },
-      (_, index) =>
-        days.slice(index * 7, index * 7 + 7)
-    );
-
-    // Determine month label positions using week indexes.
-    const months = weeks
-      .map((week, index) => {
-        const firstOfMonth = week.find(
-          (day) => day.date.getDate() === 1
-        );
-
-        return firstOfMonth
-          ? {
-              label: firstOfMonth.date.toLocaleString(
-                "en",
-                { month: "short" }
-              ),
-              weekIndex: index,
-            }
-          : null;
-      })
-      .filter(
-        (
-          item
-        ): item is {
-          label: string;
-          weekIndex: number;
-        } => item !== null
-      );
-
-    return {
-      days,
-      weeks,
-      months,
-    };
-  }, [sessions]);
-
-  const selectedActivity =
-    activityCalendar.days.find(
-      (day) =>
-        day.key === selectedActivityDate
-    );
-
-  // ===================================================
   // HISTORY FILTERING
   // ===================================================
 
@@ -1688,7 +1850,7 @@ Rules:
         <div className="ll-page-title-row">
           <SectionHeading
             title="Dashboard"
-            subtitle="Track your learning progress, study consistency, and quiz performance."
+            subtitle="Manage your learning, queued questions, and quiz performance."
           />
 
           <span
@@ -1714,6 +1876,12 @@ Rules:
                 consistency
               </p>
             </div>
+            <button
+              className="ll-text-button"
+              onClick={() => setPage("history")}
+            >
+              View learning history →
+            </button>
           </div>
 
           <div className="ll-stat-grid">
@@ -1796,302 +1964,182 @@ Rules:
             />
           </div>
 
-          <div style={{ marginTop: 22 }}>
-            <h3 style={{ marginBottom: 12 }}>
-              Recent Quiz Attempts
-            </h3>
 
-            {sortedQuizzes.length === 0 ? (
-              <div className="ll-empty-state">
-                <strong>
-                  No quiz attempts yet
-                </strong>
-
-                <p>
-                  Generate your first quiz to start
-                  tracking your performance.
-                </p>
-
-                <PrimaryButton
-                  onClick={() => setPage("quiz")}
-                >
-                  Start a quiz
-                </PrimaryButton>
-              </div>
-            ) : (
-              <div className="ll-table-scroll">
-                <table className="ll-table">
-                  <thead>
-                    <tr>
-                      <th>Topic</th>
-                      <th>Score</th>
-                      <th>Accuracy</th>
-                      <th>Date</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-
-                  <tbody>
-                    {sortedQuizzes
-                      .slice(0, 5)
-                      .map((quiz) => {
-                        const accuracy =
-                          quiz.totalQuestions
-                            ? Math.round(
-                                (quiz.score /
-                                  quiz.totalQuestions) *
-                                  100
-                              )
-                            : 0;
-
-                        return (
-                          <tr key={quiz.id}>
-                            <td>{quiz.topic}</td>
-
-                            <td>
-                              {quiz.score}/
-                              {quiz.totalQuestions}
-                            </td>
-
-                            <td>{accuracy}%</td>
-
-                            <td>
-                              {formatDate(
-                                quiz.completedAt
-                              )}
-                            </td>
-
-                            <td>
-                              <button
-                                className="ll-text-button"
-                                onClick={() => {
-                                  setSelectedRecord(null);
-                                  setSelectedQuiz(quiz);
-                                  setPage("history");
-                                }}
-                              >
-                                Review
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
         </div>
 
-        {/* ACTIVITY CALENDAR */}
+        {/* MULTI-QUESTION BACKGROUND QUEUE */}
 
-        <div className="ll-card ll-activity-card">
+        <div className="ll-card" style={{ marginBottom: 20 }}>
           <div className="ll-card-heading">
             <div>
-              <h3>Learning Activity</h3>
-              <p>
-                Your daily study activity over the last 12 months
-              </p>
+              <h3>Question Processing Queue</h3>
+              <p>Submit multiple questions. LearnLite processes them one at a time and saves each answer.</p>
             </div>
-
-            <span className="ll-activity-period">
-              Last 12 months
+            <span className={`ll-route-tag ${queueBusy ? "cloud" : "local"}`}>
+              {queueBusy ? "Processing" : "Ready"}
             </span>
           </div>
 
-          <div className="ll-activity-scroll">
-            {/* MONTH LABELS */}
+          <label htmlFor="learnlite-queue-input" style={{ display: "block", fontWeight: 600, marginBottom: 8 }}>
+            Enter your question
+          </label>
+          <input
+            id="learnlite-queue-input"
+            type="text"
+            value={queueDraft}
+            onChange={(event) => setQueueDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                addQuestionToStack();
+              }
+            }}
+            placeholder="Type your first question here..."
+            style={{ width: "100%", boxSizing: "border-box", padding: 12, borderRadius: 10, border: "1px solid var(--ll-border, #d8deea)", font: "inherit", marginBottom: 10 }}
+            disabled={queueBusy}
+          />
 
-            <div className="ll-calendar-months">
-              {activityCalendar.months.map(
-                (month, index) => (
-                  <span
-                    key={`${month.label}-${month.weekIndex}-${index}`}
-                    style={{
-                      gridColumn: `${month.weekIndex + 1}`,
-                    }}
-                  >
-                    {month.label}
-                  </span>
-                )
-              )}
+          {queueStagedQuestions.length > 0 && (
+            <div style={{ border: "1px solid var(--ll-border, #e1e6ef)", borderRadius: 10, padding: 12, marginBottom: 12 }}>
+              <strong>{queueStagedQuestions.length} question{queueStagedQuestions.length === 1 ? "" : "s"} added to this stack</strong>
+              <ol style={{ margin: "8px 0 0", paddingLeft: 22 }}>
+                {queueStagedQuestions.map((question, index) => (
+                  <li key={`${index}-${question}`} style={{ marginBottom: 4 }}>{question}</li>
+                ))}
+              </ol>
             </div>
+          )}
 
-            {/* ACTIVITY GRID */}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", marginBottom: 16 }}>
+            <PrimaryButton
+              onClick={addQuestionToStack}
+              disabled={!queueDraft.trim() || queueBusy}
+            >
+              Next question →
+            </PrimaryButton>
+            <PrimaryButton
+              onClick={() => void submitQuestionStack()}
+              disabled={(!queueDraft.trim() && queueStagedQuestions.length === 0) || queueBusy}
+            >
+              Submit {queueStagedQuestions.length + (queueDraft.trim() ? 1 : 0)} question{queueStagedQuestions.length + (queueDraft.trim() ? 1 : 0) === 1 ? "" : "s"}
+            </PrimaryButton>
+            <button
+              type="button"
+              className="ll-text-button"
+              onClick={() => {
+                if ("Notification" in window && Notification.permission === "default") {
+                  void Notification.requestPermission().then((permission) => {
+                    setStatus(permission === "granted" ? "Completion notifications enabled" : "Notifications were not enabled");
+                  });
+                } else if ("Notification" in window && Notification.permission === "granted") {
+                  setStatus("Completion notifications are already enabled");
+                } else {
+                  setStatus("Browser notifications are unavailable or blocked");
+                }
+              }}
+            >
+              Enable completion notification
+            </button>
+            {queuedQuestions.some((item) => item.status === "failed") && (
+              <button type="button" className="ll-text-button" onClick={() => void retryFailedQueueItems()}>
+                Retry failed questions
+              </button>
+            )}
+            <span className="ll-small-muted">{queuedQuestions.length} total queued</span>
+          </div>
 
-            <div className="ll-calendar-grid">
-              {activityCalendar.weeks.map(
-                (week, weekIndex) => (
-                  <div
-                    className="ll-calendar-week"
-                    key={weekIndex}
-                  >
-                    {week.map((day) => {
-                      const isSelected =
-                        selectedActivityDate ===
-                        day.key;
-
-                      return (
-                        <button
-                          key={day.key}
-                          type="button"
-                          className={[
-                            "ll-calendar-day",
-                            `level-${day.level}`,
-                            isSelected ? "selected" : "",
-                            day.future ? "future" : "",
-                          ].join(" ")}
-                          title={`${day.key} · ${formatStudyDuration(
-                            day.duration
-                          )} study time`}
-                          aria-label={`${day.key}: ${formatStudyDuration(
-                            day.duration
-                          )} study time`}
-                          aria-pressed={isSelected}
-                          disabled={day.future}
-                          onClick={() =>
-                            setSelectedActivityDate(
-                              day.key
-                            )
-                          }
-                        />
-                      );
-                    })}
+          {queuedQuestions.length === 0 ? (
+            <div className="ll-empty-state">
+              <strong>No questions in the queue</strong>
+              <p>Type a question, select Next question to add another, then Submit when your list is complete.</p>
+            </div>
+          ) : (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div className="ll-stat-grid">
+                <StatCard title="Waiting" value={queuedQuestions.filter((item) => item.status === "waiting").length} description="Waiting to be processed" />
+                <StatCard title="Processing" value={queuedQuestions.filter((item) => item.status === "processing").length} description="Currently being answered" />
+                <StatCard title="Completed" value={queuedQuestions.filter((item) => item.status === "completed").length} description="Answers saved" />
+                <StatCard title="Failed" value={queuedQuestions.filter((item) => item.status === "failed").length} description="Can be reviewed and retried" />
+              </div>
+              {queuedQuestions.slice().sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()).map((item, index) => (
+                <div key={item.id} style={{ border: "1px solid var(--ll-border, #e1e6ef)", borderRadius: 10, padding: 12, display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <strong>#{index + 1} · {item.question}</strong>
+                    <p className="ll-small-muted" style={{ margin: "6px 0 0" }}>
+                      {item.status === "completed" ? `Completed · ${item.route ?? "Route not recorded"}` : item.status === "processing" ? `Processing · ${item.route ?? "Choosing route"}` : item.status === "failed" ? `Failed · ${item.error || "Unknown error"}` : "Waiting"}
+                    </p>
+                    {item.status === "completed" && item.answer && (
+                      <details style={{ marginTop: 8 }}>
+                        <summary style={{ cursor: "pointer" }}>View answer</summary>
+                        <div style={{ marginTop: 8 }}><MarkdownContent content={item.answer} /></div>
+                      </details>
+                    )}
                   </div>
-                )
-              )}
+                  <span className={`ll-route-tag ${item.status === "completed" ? "local" : item.status === "failed" ? "cloud" : ""}`}>{item.status}</span>
+                </div>
+              ))}
             </div>
-          </div>
-
-          {/* SELECTED DATE AND LEGEND */}
-
-          <div className="ll-activity-bottom">
-            <div className="ll-selected-activity">
-              <strong>
-                {selectedActivity
-                  ? selectedActivity.date.toLocaleDateString(
-                      undefined,
-                      {
-                        day: "numeric",
-                        month: "long",
-                        year: "numeric",
-                      }
-                    )
-                  : "Select a date"}
-              </strong>
-
-              <span>
-                {selectedActivity
-                  ? formatStudyDuration(
-                      selectedActivity.duration
-                    )
-                  : ""}
-              </span>
-            </div>
-
-            <div className="ll-activity-legend">
-              <span>Less</span>
-
-              <span className="legend-box level-0" />
-              <span className="legend-box level-1" />
-              <span className="legend-box level-2" />
-              <span className="legend-box level-3" />
-              <span className="legend-box level-4" />
-
-              <span>More</span>
-            </div>
-          </div>
-
-          <p className="ll-activity-description">
-            Activity intensity is based on recorded active study time.
-            Select any day to see its exact duration.
+          )}
+          <p className="ll-small-muted" style={{ marginTop: 12 }}>
+            Processing continues while this app remains open in the browser, including when you switch tabs or minimize the window where the browser allows it. If the browser suspends the page or the computer sleeps, processing resumes when the app becomes active again.
           </p>
         </div>
 
-        {/* RECENT LEARNING ACTIVITY */}
-
-        <div className="ll-card ll-recent-card">
+        {/* SEPARATE QUIZ TOPIC STACK */}
+        <div className="ll-card" style={{ marginBottom: 20 }}>
           <div className="ll-card-heading">
             <div>
-              <h3>Recent Learning Activity</h3>
-              <p>
-                Your latest AI learning interactions
-              </p>
+              <h3>Quiz Stack</h3>
+              <p>Add topics in order. LearnLite generates one five-question quiz at a time.</p>
             </div>
-
-            <button
-              className="ll-text-button"
-              onClick={() => setPage("history")}
-            >
-              View all →
-            </button>
+            <span className={`ll-route-tag ${quizQueueBusy ? "cloud" : "local"}`}>
+              {quizQueueBusy ? "Generating" : "Ready"}
+            </span>
           </div>
 
-          {records.length === 0 ? (
-            <div className="ll-empty-state">
-              <div className="ll-empty-icon">
-                ✦
-              </div>
+          <label htmlFor="learnlite-quiz-stack-input" style={{ display: "block", fontWeight: 600, marginBottom: 8 }}>
+            Enter a quiz topic
+          </label>
+          <input
+            id="learnlite-quiz-stack-input"
+            type="text"
+            value={quizStackDraft}
+            onChange={(event) => setQuizStackDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                addQuizTopicToStack();
+              }
+            }}
+            placeholder="Example: Python loops, Machine Learning, CNN"
+            disabled={quizQueueBusy}
+            style={{ width: "100%", boxSizing: "border-box", padding: 12, borderRadius: 10, border: "1px solid var(--ll-border, #d8deea)", font: "inherit", marginBottom: 10 }}
+          />
 
-              <strong>
-                No learning activity yet
-              </strong>
-
-              <p>
-                Ask your first question to start learning.
-              </p>
-
-              <PrimaryButton
-                onClick={() => setPage("learn")}
-              >
-                Start learning
-              </PrimaryButton>
+          {quizStackStagedTopics.length > 0 && (
+            <div style={{ border: "1px solid var(--ll-border, #e1e6ef)", borderRadius: 10, padding: 12, marginBottom: 12 }}>
+              <strong>{quizStackStagedTopics.length} topic{quizStackStagedTopics.length === 1 ? "" : "s"} in this Quiz Stack</strong>
+              <ol style={{ margin: "8px 0 0", paddingLeft: 22 }}>
+                {quizStackStagedTopics.map((topic, index) => (
+                  <li key={`${index}-${topic}`} style={{ marginBottom: 4 }}>{topic}</li>
+                ))}
+              </ol>
             </div>
-          ) : (
-            [...records]
-              .sort(
-                (a, b) =>
-                  new Date(b.createdAt).getTime() -
-                  new Date(a.createdAt).getTime()
-              )
-              .slice(0, 5)
-              .map((record) => (
-                <button
-                  className="ll-activity-row"
-                  key={record.id}
-                  onClick={() => {
-                    setSelectedQuiz(null);
-                    setSelectedRecord(record);
-                    setPage("history");
-                  }}
-                >
-                  <div>
-                    <strong>{record.topic}</strong>
-
-                    <p>
-                      {makeQuizTitle(
-                        record.question
-                      )}
-                    </p>
-
-                    <span>
-                      {formatDate(record.createdAt)}
-                    </span>
-                  </div>
-
-                  <span
-                    className={`ll-route-tag ${
-                      record.route === "LOCAL"
-                        ? "local"
-                        : "cloud"
-                    }`}
-                  >
-                    {record.route}
-                  </span>
-                </button>
-              ))
           )}
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+            <PrimaryButton onClick={addQuizTopicToStack} disabled={!quizStackDraft.trim() || quizQueueBusy}>
+              Next topic →
+            </PrimaryButton>
+            <PrimaryButton onClick={() => void submitQuizStack()} disabled={(!quizStackDraft.trim() && quizStackStagedTopics.length === 0) || quizQueueBusy}>
+              {quizQueueBusy ? "Generating quizzes..." : `Submit ${quizStackStagedTopics.length + (quizStackDraft.trim() ? 1 : 0)} topic${quizStackStagedTopics.length + (quizStackDraft.trim() ? 1 : 0) === 1 ? "" : "s"}`}
+            </PrimaryButton>
+          </div>
+          <p className="ll-small-muted" style={{ marginTop: 10 }}>
+            Quiz topics are processed in the order you add them. Generated quizzes appear in Quick Quiz with a Start Quiz button.
+          </p>
         </div>
+
       </>
     );
   }
@@ -2273,43 +2321,96 @@ Rules:
       <>
         <SectionHeading
           title="Quick Quiz"
-          subtitle="Test your understanding with five interactive questions."
+          subtitle="Create quiz topics, track generation, and attempt your generated quizzes."
         />
 
-        <div className="ll-card ll-quiz-generator">
-          <label className="ll-field">
-            Quiz topic
+        {/* The same Quiz Stack is available from Dashboard and Quick Quiz. */}
+        <div className="ll-card" style={{ marginBottom: 20 }}>
+          <div className="ll-card-heading">
+            <div>
+              <h3>Quiz Stack</h3>
+              <p>Add topics one by one. LearnLite generates one five-question quiz at a time.</p>
+            </div>
+            <span className={`ll-route-tag ${quizQueueBusy ? "cloud" : "local"}`}>
+              {quizQueueBusy ? "Generating" : "Ready"}
+            </span>
+          </div>
 
-            <input
-              value={quizTopic}
-              onChange={(e) =>
-                setQuizTopic(e.target.value)
-              }
-              placeholder="Example: Python loops, Machine Learning, CNN"
-              disabled={
-                quizQuestions.length > 0 &&
-                !quizFinished
-              }
-            />
+          <label htmlFor="learnlite-quick-quiz-stack-input" style={{ display: "block", fontWeight: 600, marginBottom: 8 }}>
+            Enter a quiz topic
           </label>
+          <input
+            id="learnlite-quick-quiz-stack-input"
+            type="text"
+            value={quizStackDraft}
+            onChange={(event) => setQuizStackDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                addQuizTopicToStack();
+              }
+            }}
+            placeholder="Example: Python loops, Machine Learning, CNN"
+            disabled={quizQueueBusy}
+            style={{ width: "100%", boxSizing: "border-box", padding: 12, borderRadius: 10, border: "1px solid var(--ll-border, #d8deea)", font: "inherit", marginBottom: 10 }}
+          />
 
-          <PrimaryButton
-            onClick={() =>
-              void generateQuiz()
-            }
-            disabled={
-              loading || !quizTopic.trim()
-            }
-          >
-            {loading
-              ? "Generating quiz..."
-              : "Generate five questions"}
-          </PrimaryButton>
+          {quizStackStagedTopics.length > 0 && (
+            <div style={{ border: "1px solid var(--ll-border, #e1e6ef)", borderRadius: 10, padding: 12, marginBottom: 12 }}>
+              <strong>{quizStackStagedTopics.length} topic{quizStackStagedTopics.length === 1 ? "" : "s"} in this Quiz Stack</strong>
+              <ol style={{ margin: "8px 0 0", paddingLeft: 22 }}>
+                {quizStackStagedTopics.map((topic, index) => (
+                  <li key={`${index}-${topic}`} style={{ marginBottom: 4 }}>{topic}</li>
+                ))}
+              </ol>
+            </div>
+          )}
 
-          <p className="ll-small-muted">
-            Quiz questions are generated using the
-            on-device model.
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+            <PrimaryButton onClick={addQuizTopicToStack} disabled={!quizStackDraft.trim() || quizQueueBusy}>
+              Next topic →
+            </PrimaryButton>
+            <PrimaryButton onClick={() => void submitQuizStack()} disabled={(!quizStackDraft.trim() && quizStackStagedTopics.length === 0) || quizQueueBusy}>
+              {quizQueueBusy ? "Generating quizzes..." : `Submit ${quizStackStagedTopics.length + (quizStackDraft.trim() ? 1 : 0)} topic${quizStackStagedTopics.length + (quizStackDraft.trim() ? 1 : 0) === 1 ? "" : "s"}`}
+            </PrimaryButton>
+          </div>
+          <p className="ll-small-muted" style={{ marginTop: 10 }}>
+            Topics added here are shared with the Dashboard Quiz Stack and are processed in the order submitted.
           </p>
+        </div>
+
+        <div className="ll-card">
+          <div className="ll-card-heading">
+            <div>
+              <h3>Generated Quizzes</h3>
+              <p>Completed quizzes appear here with a button to start attempting them.</p>
+            </div>
+          </div>
+
+          {generatedQuizzes.length === 0 ? (
+            <div className="ll-empty-state">
+              <strong>No generated quizzes yet</strong>
+              <p>Add a topic to the Quiz Stack above and submit it. Once generation finishes, the quiz will appear here with a Start Quiz button.</p>
+            </div>
+          ) : (
+            <div style={{ display: "grid", gap: 10 }}>
+              {generatedQuizzes.map((item, index) => (
+                <div key={item.id} style={{ border: "1px solid var(--ll-border, #e1e6ef)", borderRadius: 10, padding: 14, display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <strong>#{index + 1} · {item.topic}</strong>
+                    <p className="ll-small-muted" style={{ margin: "6px 0 0" }}>
+                      {item.status === "ready" ? "Ready · 5 questions generated" : item.status === "generating" ? "Generating five questions..." : item.status === "failed" ? `Generation failed · ${item.error}` : "Waiting in quiz queue"}
+                    </p>
+                  </div>
+                  {item.status === "ready" ? (
+                    <PrimaryButton onClick={() => startGeneratedQuiz(item)}>Start Quiz</PrimaryButton>
+                  ) : (
+                    <span className={`ll-route-tag ${item.status === "failed" ? "cloud" : "local"}`}>{item.status}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {error && (
@@ -2498,9 +2599,10 @@ Rules:
                   setSelectedOption(null);
                   setAnswerRevealed(false);
                   setQuizTopic("");
+                  setQuizStartedAt("");
                 }}
               >
-                Generate another quiz
+                Back to generated quizzes
               </PrimaryButton>
             </div>
           )}
@@ -3090,7 +3192,7 @@ Rules:
           </span>
         </div>
 
-        {page === "dashboard" && <Dashboard />}
+        {page === "dashboard" && Dashboard()}
 
         {page === "learn" && LearnPage()}
 

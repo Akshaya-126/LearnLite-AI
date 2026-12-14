@@ -40,20 +40,11 @@ type LearningRecordUpdates = Partial<
 export interface LearningSession {
   id: string;
   userId: string;
-
-  // Session start and end timestamps.
   startedAt: string;
   endedAt: string | null;
-
-  // Last activity timestamp, used for idle detection.
   lastActivityAt: string;
-
-  // Total active time in seconds.
   durationSeconds: number;
-
-  // Local calendar date in YYYY-MM-DD format.
   activityDate: string;
-
   syncStatus: SyncStatus;
 }
 
@@ -74,10 +65,7 @@ export interface QuizQuestion {
   id: string;
   question: string;
   options: QuizOption[];
-
-  // Correct option ID, stored for later review.
   correctAnswer: string;
-
   explanation: string;
 }
 
@@ -90,17 +78,13 @@ export interface QuizAnswer {
 export interface QuizAttempt {
   id: string;
   userId: string;
-
   topic: string;
   questions: QuizQuestion[];
   answers: QuizAnswer[];
-
   score: number;
   totalQuestions: number;
-
   startedAt: string;
   completedAt: string;
-
   durationSeconds: number;
   syncStatus: SyncStatus;
 }
@@ -110,15 +94,52 @@ export type QuizAttemptUpdates = Partial<
 >;
 
 // ------------------------------------------
+// 4. QUESTION QUEUE
+// ------------------------------------------
+
+export type QuestionQueueStatus =
+  | "waiting"
+  | "processing"
+  | "completed"
+  | "failed";
+
+export interface QueuedQuestion {
+  id: string;
+  userId: string;
+
+  // Groups questions submitted together.
+  batchId: string;
+
+  question: string;
+
+  status: QuestionQueueStatus;
+
+  // Selected when the question starts processing.
+  route: InferenceRoute | null;
+
+  answer: string;
+  error: string;
+
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export type QueuedQuestionUpdates = Partial<
+  Omit<QueuedQuestion, "id" | "userId">
+>;
+
+// ------------------------------------------
 // DATABASE CONFIGURATION
 // ------------------------------------------
 
 const DB_NAME = "EdgePilotDB";
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 
 const LEARNING_STORE = "learningRecords";
 const SESSION_STORE = "learningSessions";
 const QUIZ_STORE = "quizAttempts";
+const QUEUE_STORE = "questionQueue";
 
 const USER_INDEX = "userId";
 
@@ -158,7 +179,7 @@ function openDatabase(): Promise<IDBDatabase> {
         });
       }
 
-      // Create learning sessions.
+      // Create or reuse learning sessions.
       let sessionStore: IDBObjectStore;
 
       if (!db.objectStoreNames.contains(SESSION_STORE)) {
@@ -175,7 +196,7 @@ function openDatabase(): Promise<IDBDatabase> {
         });
       }
 
-      // Create quiz attempts.
+      // Create or reuse quiz attempts.
       let quizStore: IDBObjectStore;
 
       if (!db.objectStoreNames.contains(QUIZ_STORE)) {
@@ -188,6 +209,23 @@ function openDatabase(): Promise<IDBDatabase> {
 
       if (!quizStore.indexNames.contains(USER_INDEX)) {
         quizStore.createIndex(USER_INDEX, USER_INDEX, {
+          unique: false,
+        });
+      }
+
+      // Create or reuse the question queue.
+      let queueStore: IDBObjectStore;
+
+      if (!db.objectStoreNames.contains(QUEUE_STORE)) {
+        queueStore = db.createObjectStore(QUEUE_STORE, {
+          keyPath: "id",
+        });
+      } else {
+        queueStore = transaction.objectStore(QUEUE_STORE);
+      }
+
+      if (!queueStore.indexNames.contains(USER_INDEX)) {
+        queueStore.createIndex(USER_INDEX, USER_INDEX, {
           unique: false,
         });
       }
@@ -253,7 +291,7 @@ function saveUserRecord<T extends StoredRecord>(
         request.onsuccess = () => {
           const existing = request.result as T | undefined;
 
-          // Prevent overwriting a record belonging to another user.
+          // Prevent overwriting another user's record.
           if (existing && existing.userId !== record.userId) {
             transaction.abort();
             return;
@@ -386,9 +424,9 @@ function markUserRecordSynced(
   );
 }
 
-function getPendingUserRecords<T extends StoredRecord & {
-  syncStatus: SyncStatus;
-}>(
+function getPendingUserRecords<
+  T extends StoredRecord & { syncStatus: SyncStatus }
+>(
   storeName: string,
   userId: string
 ): Promise<T[]> {
@@ -689,4 +727,49 @@ export async function deleteQuizAttempt(
   id: string
 ): Promise<void> {
   return deleteUserRecord(QUIZ_STORE, userId, id);
+}
+
+// ------------------------------------------
+// QUESTION QUEUE FUNCTIONS
+// ------------------------------------------
+
+export async function saveQueuedQuestion(
+  question: QueuedQuestion
+): Promise<void> {
+  return saveUserRecord(QUEUE_STORE, question);
+}
+
+export async function getAllQueuedQuestions(
+  userId: string
+): Promise<QueuedQuestion[]> {
+  const questions = await getUserRecords<QueuedQuestion>(
+    QUEUE_STORE,
+    userId
+  );
+
+  return questions.sort(
+    (a, b) =>
+      new Date(a.createdAt).getTime() -
+      new Date(b.createdAt).getTime()
+  );
+}
+
+export async function updateQueuedQuestion(
+  userId: string,
+  id: string,
+  updates: QueuedQuestionUpdates
+): Promise<void> {
+  return updateUserRecord(
+    QUEUE_STORE,
+    userId,
+    id,
+    updates
+  );
+}
+
+export async function deleteQueuedQuestion(
+  userId: string,
+  id: string
+): Promise<void> {
+  return deleteUserRecord(QUEUE_STORE, userId, id);
 }
